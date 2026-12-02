@@ -290,3 +290,72 @@ fn sqlite_url_options(url: &str) -> Result<sqlx::sqlite::SqliteConnectOptions> {
 
     Ok(options)
 }
+
+/// Whether a SQLite source opens an in-memory database.
+///
+/// `SQLx` keeps its in-memory flag private, and turning the options back into a URL with
+/// `to_url_lossy` panics when the filename is a Windows path, such as the one `Sqlite::options`
+/// makes by joining a relative filename onto the base path. So a URL is read as `SQLx`'s parser
+/// reads it: the database part is `:memory:`, or the query has `mode=memory`. Typed options are in
+/// memory when they still name `SQLx`'s in-memory database: `:memory:`, which `in_memory(true)`
+/// keeps, or the `file:sqlx-in-memory-N` that parsing `sqlite::memory:` gives.
+#[cfg(feature = "database-sqlite")]
+pub(crate) fn sqlite_in_memory(source: &Source) -> bool {
+    match source {
+        Source::Url(url) => {
+            let url = url.trim_start_matches("sqlite://").trim_start_matches("sqlite:");
+            let (database, query) = url.split_once('?').unwrap_or((url, ""));
+            database == ":memory:"
+                || url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| key == "mode" && value == "memory")
+        }
+        Source::Sqlite(options) => {
+            let filename = options.get_filename();
+            filename == Path::new(":memory:")
+                || filename
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("file:sqlx-in-memory-"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, feature = "database-sqlite"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_in_memory_reads_the_url_without_building_one() {
+        for (url, in_memory) in [
+            ("sqlite::memory:", true),
+            ("sqlite://:memory:", true),
+            ("sqlite://?mode=memory", true),
+            ("sqlite://?mode=memory&cache=shared", true),
+            ("sqlite://storage/app/database.sqlite?mode=memory", true),
+            (r"sqlite://C:\app\storage\app\database.sqlite?mode=memory", true),
+            ("sqlite://storage/app/database.sqlite?mode=rwc", false),
+            ("sqlite://storage/app/database.sqlite?mode=ro", false),
+            (r"sqlite://C:\app\storage\app\database.sqlite?mode=rwc", false),
+            ("sqlite:///srv/app/database.sqlite", false),
+        ] {
+            assert_eq!(sqlite_in_memory(&Source::Url(url.into())), in_memory, "{url}");
+        }
+    }
+
+    #[test]
+    fn sqlite_in_memory_reads_typed_options() {
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        for (options, in_memory) in [
+            (SqliteConnectOptions::new().in_memory(true), true),
+            ("sqlite::memory:".parse().expect("parses"), true),
+            (SqliteConnectOptions::new().filename(r"C:\app\database.sqlite"), false),
+            (SqliteConnectOptions::new().filename("database.sqlite"), false),
+        ] {
+            assert_eq!(
+                sqlite_in_memory(&Source::Sqlite(options.clone())),
+                in_memory,
+                "{options:?}"
+            );
+        }
+    }
+}
